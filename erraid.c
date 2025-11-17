@@ -1,5 +1,5 @@
 
-
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <stdio.h>
@@ -45,30 +45,33 @@ void execute_task(Task *task) {
     snprintf(err_file, sizeof(err_file), "%s/stderr", log_dir);
     snprintf(status_file, sizeof(status_file), "%s/status", log_dir);
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        FILE *out = freopen(out_file, "a", stdout);
-        FILE *err = freopen(err_file, "a", stderr);
-        if (!out || !err) {
-            perror("freopen");
-            exit(1);
-        }
+   pid_t pid = fork();
+if (pid == 0) {
+    // Processus fils
+    int fd_out = open(out_file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd_err = open(err_file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd_out < 0 || fd_err < 0) { perror("open"); exit(1); }
+    dup2(fd_out, STDOUT_FILENO);
+    dup2(fd_err, STDERR_FILENO);
+    close(fd_out);
+    close(fd_err);
 
-        execl("/bin/sh", "sh", "-c", task->cmd, NULL);
-        perror("exec");
-        exit(1);
-    } else if (pid > 0) {
-        int status;
-        waitpid(pid, &status, 0);
-        FILE *f = fopen(status_file, "a");
-        if (f) {
-            time_t now = time(NULL);
-            fprintf(f, "%s %d\n", ctime(&now), WEXITSTATUS(status));
-            fclose(f);
-        }
-    } else {
-        perror("fork");
+    execl("/bin/sh", "sh", "-c", task->cmd, NULL);
+    perror("execl");
+    exit(1);
+} else if (pid > 0) {
+    int status;
+    waitpid(pid, &status, 0);
+    FILE *f = fopen(status_file, "a");
+    if (f) {
+        time_t now = time(NULL);
+        fprintf(f, "%s %d\n", ctime(&now), WEXITSTATUS(status));
+        fclose(f);
     }
+} else {
+    perror("fork");
+}
+
 }
 
 /* Lecture du fichier schedule */
