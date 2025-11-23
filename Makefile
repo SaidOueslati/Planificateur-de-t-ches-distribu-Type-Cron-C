@@ -5,6 +5,8 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -O2
 
+.PHONY: all clean distclean 
+
 # Cibles par défaut
 all: erraid
 
