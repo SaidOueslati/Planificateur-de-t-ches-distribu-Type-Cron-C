@@ -34,7 +34,6 @@ void handle_sigint(int sig) {
 
 /* Fonction pour exécuter une commande et enregistrer les logs */
 void execute_task(Task *task) {
-    printf("Running task %s: %s\n", task->id, task->cmd);
 
     char log_dir[256];
     snprintf(log_dir, sizeof(log_dir), "%s/%s", LOGS_DIR, task->id);
@@ -44,6 +43,10 @@ void execute_task(Task *task) {
     snprintf(out_file, sizeof(out_file), "%s/stdout", log_dir);
     snprintf(err_file, sizeof(err_file), "%s/stderr", log_dir);
     snprintf(status_file, sizeof(status_file), "%s/status", log_dir);
+    // Effacer les fichiers de logs avant chaque exécution de tâche
+    truncate(out_file, 0);
+    truncate(err_file, 0);
+    truncate(status_file, 0);
 
    pid_t pid = fork();
 if (pid == 0) {
@@ -64,8 +67,7 @@ if (pid == 0) {
     waitpid(pid, &status, 0);
     FILE *f = fopen(status_file, "a");
     if (f) {
-        time_t now = time(NULL);
-        fprintf(f, "%s %d\n", ctime(&now), WEXITSTATUS(status));
+        fprintf(f, "%s %d\n", WEXITSTATUS(status));
         fclose(f);
     }
 } else {
