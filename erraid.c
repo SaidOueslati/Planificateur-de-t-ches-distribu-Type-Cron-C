@@ -67,7 +67,7 @@ if (pid == 0) {
     waitpid(pid, &status, 0);
     FILE *f = fopen(status_file, "a");
     if (f) {
-        fprintf(f, "%s %d\n", WEXITSTATUS(status));
+        fprintf(f, "%d\n", WEXITSTATUS(status));
         fclose(f);
     }
 } else {
