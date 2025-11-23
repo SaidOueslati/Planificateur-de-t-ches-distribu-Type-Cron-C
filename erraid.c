@@ -79,12 +79,23 @@ void parse_schedule(Task *task, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
         perror("open schedule");
+        // On désactive la tâche si le schedule est absent
+        memset(task->minutes, 0, sizeof(task->minutes));
+        memset(task->hours, 0, sizeof(task->hours));
+        memset(task->days, 0, sizeof(task->days));
         return;
     }
-    // pour le moment, on exécute toujours la tâche (simplification)
-    for (int i = 0; i < 60; i++) task->minutes[i] = 1;
-    for (int i = 0; i < 24; i++) task->hours[i] = 1;
-    for (int i = 0; i < 7; i++) task->days[i] = 1;
+    int minute, hour, day;
+    // Ex: "5 10 *" => minute=5, hour=10, day=all
+    while (fscanf(f, "%d %d %d", &minute, &hour, &day) == 3) {
+        if (minute >= 0 && minute < 60) task->minutes[minute] = 1;
+        if (hour >= 0 && hour < 24) task->hours[hour] = 1;
+        if (day == -1) { // Convention: -1 = joker (*)
+            for (int i = 0; i < 7; i++) task->days[i] = 1;
+        } else if (day >= 0 && day < 7) {
+            task->days[day] = 1;
+        }
+    }
     fclose(f);
 }
 
