@@ -8,15 +8,16 @@ CFLAGS = -Wall -Wextra -std=c99 -O2
 .PHONY: all clean distclean 
 
 # Cibles par défaut
-all: erraid
+all: erraid tadmor
 
 # Compilation du démon erraid
 erraid: erraid.o
 	$(CC) $(CFLAGS) -o erraid erraid.o
 
 # Compilation du client tadmor (à faire plus tard)
-tadmor: tadmor.o
-	$(CC) $(CFLAGS) -o tadmor tadmor.o
+tadmor: 
+	touch tadmor
+	chmod +x tadmor
 
 # Règle générique pour les fichiers .o
 %.o: %.c
