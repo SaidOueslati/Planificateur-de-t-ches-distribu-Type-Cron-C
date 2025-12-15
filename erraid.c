@@ -27,6 +27,18 @@ typedef struct {
     uint8_t days;
 } Timing;
 
+/* Fonctions de consultation  :
+ * - format_list_tasks : retourne une chaîne listant toutes les tâches.
+ * - format_task_info  : retourne des infos sur une tâche donnée.
+ * - format_task_history : retourne l'historique (times-exitcodes) d'une tâche.
+ * La chaîne retournée doit être libérée avec free() par l'appelant.
+ */
+static char *format_list_tasks(void);
+static char *format_task_info(const char *task_id);
+static char *format_task_history(const char *task_id);
+
+
+
 /*gere le signal d'interruption SIGINT pour l'arret propre*/
 static void handle_sigint(int sig) {
     (void)sig;
@@ -225,6 +237,178 @@ static void process_task(const char *task_id) {
     close(fd_err);
     exit(0);
 }
+
+/* Construit une chaîne listant toutes les tâches présentes dans TASKS_DIR.
+ * Format simple : une ligne par tâche, contenant seulement son id.
+ * Retour : pointeur sur une chaîne allouée dynamiquement, à free() par l'appelant.
+ * En cas d'erreur, retourne NULL.
+ */
+static char *format_list_tasks(void) {
+    DIR *d = opendir(TASKS_DIR);
+    if (!d) return NULL;
+
+    /* Buffer dynamique pour stocker progressivement le résultat. */
+    size_t cap = 1024;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        closedir(d);
+        return NULL;
+    }
+    buf[0] = '\0';
+
+    struct dirent *entry;
+    while ((entry = readdir(d)) != NULL) {
+        /* Ignorer les entrées . et .. et les fichiers cachés. */
+        if (entry->d_name[0] == '.') continue;
+
+        char task_path[MAX_PATH_LEN];
+        struct stat st;
+        snprintf(task_path, sizeof(task_path), "%s/%s", TASKS_DIR, entry->d_name);
+        if (stat(task_path, &st) < 0) continue;
+        if (!S_ISDIR(st.st_mode)) continue; /* On ne garde que les répertoires de tâches. */
+
+        /* Ligne ajoutée au résultat pour cette tâche. */
+        char line[256];
+        snprintf(line, sizeof(line), "%s\n", entry->d_name);
+
+        size_t l = strlen(line);
+        /* Réallouer si le buffer est trop petit. */
+        if (len + l + 1 > cap) {
+            cap *= 2;
+            char *nbuf = realloc(buf, cap);
+            if (!nbuf) {
+                free(buf);
+                closedir(d);
+                return NULL;
+            }
+            buf = nbuf;
+        }
+        memcpy(buf + len, line, l);
+        len += l;
+        buf[len] = '\0';
+    }
+    closedir(d);
+    return buf;
+}
+
+
+/* Construit une chaîne contenant des informations sur une tâche donnée.
+ * Pour l'instant : id + valeurs brutes du timing (minutes/heures/jours).
+ * Retour : chaîne allouée dynamiquement à free() par l'appelant.
+ * En cas d'erreur (tâche introuvable, timing illisible), retourne un message d'erreur.
+ */
+static char *format_task_info(const char *task_id) {
+    char task_dir[MAX_PATH_LEN];
+    snprintf(task_dir, sizeof(task_dir), "%s/%s", TASKS_DIR, task_id);
+    struct stat st;
+
+    /* Vérifier que la tâche existe bien et que c'est un répertoire. */
+    if (stat(task_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        return strdup("ERROR: task not found\n");
+    }
+
+    Timing t;
+    /* Lire le fichier binaire timing associé à cette tâche. */
+    if (lire_timing(task_id, &t) != 0) {
+        return strdup("ERROR: cannot read timing\n");
+    }
+
+    /* Buffer pour formater les infos. On reste simple pour l'instant. */
+    char *buf = malloc(256);
+    if (!buf) return NULL;
+    snprintf(buf, 256,
+             "TASK %s\nMINUTES: 0x%016lx\nHOURS: 0x%08x\nDAYS: 0x%02x\n",
+             task_id,
+             (unsigned long)t.minutes,
+             (unsigned int)t.hours,
+             (unsigned int)t.days);
+    return buf;
+}
+
+/* Construit une chaîne décrivant l'historique d'exécution d'une tâche.
+ * Lit le fichier binaire times-exitcodes (timestamp + code de sortie).
+ * Chaque ligne produite aura le format :
+ *   YYYY-MM-DD HH:MM:SS EXIT=code
+ * Retour : chaîne allouée dynamiquement à free() par l'appelant.
+ * Si la tâche n'existe pas : "ERROR: task not found\n"
+ * Si pas d'historique : "ERROR: no history\n"
+ */
+static char *format_task_history(const char *task_id) {
+    char task_dir[MAX_PATH_LEN];
+    snprintf(task_dir, sizeof(task_dir), "%s/%s", TASKS_DIR, task_id);
+
+    struct stat st;
+    /* Vérifier que la tâche existe. */
+    if (stat(task_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        return strdup("ERROR: task not found\n");
+    }
+
+    char path[MAX_PATH_LEN];
+    snprintf(path, sizeof(path), "%s/times-exitcodes", task_dir);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        /* Pas d'historique : on renvoie un message explicite. */
+        return strdup("ERROR: no history\n");
+    }
+
+    /* Buffer dynamique pour accumuler l'historique formaté. */
+    size_t cap = 1024;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    buf[0] = '\0';
+
+    while (1) {
+        int64_t t_be;
+        uint16_t c_be;
+
+        /* Lecture d'un enregistrement (timestamp + code de sortie). */
+        ssize_t r1 = lire_exact(fd, &t_be, sizeof(t_be));
+        if (r1 == 0) break;  /* fin de fichier */
+        if (r1 != (ssize_t)sizeof(t_be)) break;
+        if (lire_exact(fd, &c_be, sizeof(c_be)) != (ssize_t)sizeof(c_be)) break;
+
+        int64_t t = be64toh(t_be);
+        uint16_t c = be16toh(c_be);
+
+        /* Conversion du timestamp en date/heure lisible. */
+        time_t tt = (time_t)t;
+        struct tm *tm = localtime(&tt);
+        char timebuf[64];
+        if (tm) {
+            strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", tm);
+        } else {
+            snprintf(timebuf, sizeof(timebuf), "UNKNOWN_TIME");
+        }
+
+        /* Ligne texte pour cet enregistrement. */
+        char line[128];
+        snprintf(line, sizeof(line), "%s EXIT=%u\n", timebuf, (unsigned)c);
+
+        size_t l = strlen(line);
+        /* Réalloue si nécessaire pour ajouter la nouvelle ligne. */
+        if (len + l + 1 > cap) {
+            cap *= 2;
+            char *nbuf = realloc(buf, cap);
+            if (!nbuf) {
+                free(buf);
+                close(fd);
+                return NULL;
+            }
+            buf = nbuf;
+        }
+        memcpy(buf + len, line, l);
+        len += l;
+        buf[len] = '\0';
+    }
+    close(fd);
+    return buf;
+}
+
 
 int main(int argc, char *argv[]) {
     (void)argc;
