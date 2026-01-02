@@ -16,14 +16,20 @@
 #include <stdint.h>
 #include <signal.h>
 
-#define FIFO_REQ "./erraid.fifo"
+#define DEFAULT_PIPESDIR "./pipes"  /* temporaire, à remplacer plus tard par -P */
+#define REQ_PIPE_NAME  "erraid-request-pipe"
+#define REP_PIPE_NAME  "erraid-reply-pipe"
 #define MAX_MSG 1024
 #define TASKS_DIR "./tasks"
 #define MAX_PATH_LEN 512
 #define TYPE_SIMPLE 0x5349
 #define TYPE_SEQ 0x5351
 
+
+
 volatile sig_atomic_t stop = 0;
+static int g_fd_rep = -1;
+
 
 typedef struct {
     uint64_t minutes;
@@ -41,6 +47,9 @@ static char *format_list_tasks(void);
 static char *format_task_info(const char *task_id);
 static char *format_task_history(const char *task_id);
 
+static void make_pipe_path(char *dst, size_t dstsz, const char *pipesdir, const char *name) {
+    snprintf(dst, dstsz, "%s/%s", pipesdir, name);
+}
 
 
 /*gere le signal d'interruption SIGINT pour l'arret propre*/
@@ -428,16 +437,21 @@ static void write_all(int fd, const void *buf, size_t n) {
 }
 
 /* Envoie une réponse au client dans sa FIFO */
-static void reply_to_client(const char *reply_fifo, const char *payload, int is_error) {
-    int fd = open(reply_fifo, O_WRONLY | O_NONBLOCK);
-    if (fd < 0) return;
+static char g_rep_path[MAX_PATH_LEN] = {0};  /* à mettre en global, en haut */
 
-    if (is_error) write_all(fd, "ERR\n", 4);
-    else write_all(fd, "OK\n", 3);
+static void reply_to_client(const char *payload, int is_error) {
+    if (g_fd_rep < 0) {
+        g_fd_rep = open(g_rep_path, O_WRONLY | O_NONBLOCK);
+        if (g_fd_rep < 0) return; /* toujours pas de lecteur */
+    }
 
-    if (payload) write_all(fd, payload, strlen(payload));
-    close(fd);
+    if (is_error) write_all(g_fd_rep, "ERR\n", 4);
+    else write_all(g_fd_rep, "OK\n", 3);
+
+    if (payload) write_all(g_fd_rep, payload, strlen(payload));
 }
+
+
 
 /* Traite une requête (une ligne) reçue sur la FIFO */
 static void handle_request_line(char *line) {
@@ -445,42 +459,37 @@ static void handle_request_line(char *line) {
 
     char cmd[16] = {0};
     char arg1[256] = {0};
-    char reply_fifo[MAX_PATH_LEN] = {0};
 
-    int n = sscanf(line, "%15s %255s %511s", cmd, arg1, reply_fifo);
-    if (n < 2) return;
+    /* On ne lit plus de reply_fifo : réponse via erraid-reply-pipe */
+    int n = sscanf(line, "%15s %255s", cmd, arg1);
+    if (n < 1) return;
 
     if (strcmp(cmd, "LIST") == 0) {
-        /* LIST <reply_fifo> */
-        strncpy(reply_fifo, arg1, sizeof(reply_fifo) - 1);
         char *s = format_list_tasks();
-        if (!s) reply_to_client(reply_fifo, "cannot list tasks\n", 1);
-        else { reply_to_client(reply_fifo, s, 0); free(s); }
+        if (!s) reply_to_client("cannot list tasks\n", 1);
+        else { reply_to_client(s, 0); free(s); }
         return;
     }
 
     if (strcmp(cmd, "INFO") == 0) {
-        /* INFO <id> <reply_fifo> */
-        if (n < 3) return;
+        if (n < 2) return;
         char *s = format_task_info(arg1);
-        if (!s) reply_to_client(reply_fifo, "cannot read info\n", 1);
-        else { reply_to_client(reply_fifo, s, 0); free(s); }
+        if (!s) reply_to_client("cannot read info\n", 1);
+        else { reply_to_client(s, 0); free(s); }
         return;
     }
 
     if (strcmp(cmd, "HIST") == 0) {
-        /* HIST <id> <reply_fifo> */
-        if (n < 3) return;
+        if (n < 2) return;
         char *s = format_task_history(arg1);
-        if (!s) reply_to_client(reply_fifo, "cannot read history\n", 1);
-        else { reply_to_client(reply_fifo, s, 0); free(s); }
+        if (!s) reply_to_client("cannot read history\n", 1);
+        else { reply_to_client(s, 0); free(s); }
         return;
     }
 
-    /* commande inconnue : tenter de répondre si on a un reply_fifo */
-    strncpy(reply_fifo, arg1, sizeof(reply_fifo) - 1);
-    reply_to_client(reply_fifo, "unknown command\n", 1);
+    reply_to_client("unknown command\n", 1);
 }
+
 
 
 
@@ -488,22 +497,55 @@ int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
     signal(SIGINT, handle_sigint);
-    /* FIFO de requêtes (bloc A) */
-    unlink(FIFO_REQ);
-    if (mkfifo(FIFO_REQ, 0644) < 0 && errno != EEXIST) {
-        perror("mkfifo");
+
+    const char *pipesdir = DEFAULT_PIPESDIR;
+
+    /* Créer le répertoire des pipes si besoin */
+    if (mkdir(pipesdir, 0755) < 0 && errno != EEXIST) {
+        perror("mkdir pipesdir");
         return 1;
     }
 
-    int fd_fifo = open(FIFO_REQ, O_RDONLY | O_NONBLOCK);
-    if (fd_fifo < 0) {
-        perror("open FIFO_REQ");
+    char req_path[MAX_PATH_LEN];
+    char rep_path[MAX_PATH_LEN];
+    make_pipe_path(req_path, sizeof(req_path), pipesdir, REQ_PIPE_NAME);
+    make_pipe_path(rep_path, sizeof(rep_path), pipesdir, REP_PIPE_NAME);
+    strncpy(g_rep_path, rep_path, sizeof(g_rep_path) - 1);
+    g_rep_path[sizeof(g_rep_path) - 1] = '\0';
+
+    
+
+    /* Créer les FIFOs si elles n'existent pas */
+    if (mkfifo(req_path, 0644) < 0 && errno != EEXIST) {
+        perror("mkfifo request");
+        return 1;
+    }
+    if (mkfifo(rep_path, 0644) < 0 && errno != EEXIST) {
+        perror("mkfifo reply");
         return 1;
     }
 
-    /* garder un writer ouvert pour éviter EOF quand aucun client */
-    int fd_fifo_w = open(FIFO_REQ, O_WRONLY | O_NONBLOCK);
-    (void)fd_fifo_w;
+    /* Ouvrir la FIFO de requête en lecture non bloquante */
+    int fd_req = open(req_path, O_RDONLY | O_NONBLOCK);
+    if (fd_req < 0) {
+        perror("open request pipe");
+        return 1;
+    }
+
+    /* Garder aussi un writer ouvert sur la requête pour éviter EOF */
+    int fd_req_w = open(req_path, O_WRONLY | O_NONBLOCK);
+    (void)fd_req_w;
+
+    /* Ouvrir la FIFO de réponse en écriture (le démon écrit, le client lit) */
+    int fd_rep = open(rep_path, O_WRONLY | O_NONBLOCK);
+    if (fd_rep < 0) {
+        /* Si aucun client n'a encore ouvert la FIFO en lecture,
+           open(O_WRONLY) peut échouer avec ENXIO. On réessaiera plus tard. */
+        fd_rep = -1;
+    }
+    g_fd_rep = fd_rep;
+
+
 
     mkdir(TASKS_DIR, 0755);
 
@@ -519,34 +561,36 @@ int main(int argc, char *argv[]) {
 
         fd_set rfds;
         FD_ZERO(&rfds);
-        FD_SET(fd_fifo, &rfds);
+        FD_SET(fd_req, &rfds);
+
 
         struct timeval tv;
         tv.tv_sec = timeout_sec;
         tv.tv_usec = 0;
 
-        int sr = select(fd_fifo + 1, &rfds, NULL, NULL, &tv);
-        if (sr > 0 && FD_ISSET(fd_fifo, &rfds)) {
+        int sr = select(fd_req + 1, &rfds, NULL, NULL, &tv);
+            if (sr > 0 && FD_ISSET(fd_req, &rfds)) {
             char buf[MAX_MSG];
-            ssize_t nread = read(fd_fifo, buf, sizeof(buf) - 1);
+            ssize_t nread = read(fd_req, buf, sizeof(buf) - 1);
 
             if (nread < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                perror("read FIFO_REQ");
+                perror("read request pipe");
                 continue;
             }
 
             if (nread == 0) {
-                /* EOF: réouvrir la FIFO */
-                close(fd_fifo);
-                fd_fifo = open(FIFO_REQ, O_RDONLY | O_NONBLOCK);
-                if (fd_fifo < 0) {
-                    perror("reopen FIFO_REQ");
+                /* EOF: réouvrir la FIFO request */
+                close(fd_req);
+                fd_req = open(req_path, O_RDONLY | O_NONBLOCK);
+                if (fd_req < 0) {
+                    perror("reopen request pipe");
                     stop = 1;
                 }
                 continue;
             }
+
 
             /* nread > 0 : traiter les requêtes */
             buf[nread] = '\0';
@@ -589,10 +633,13 @@ int main(int argc, char *argv[]) {
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
     }
     fprintf(stderr, "erraid: reçu signal de terminaison. Sortie.\n");
-    close(fd_fifo);
-    if (fd_fifo_w >= 0) close(fd_fifo_w);
-    unlink(FIFO_REQ);
+    close(fd_req);
+    if (fd_req_w >= 0) close(fd_req_w);
+    if (fd_rep >= 0) close(fd_rep);
 
+    /* optionnel : tu peux laisser ou enlever les unlink */
+    unlink(req_path);
+    unlink(rep_path);
     return 0;
     
 }
