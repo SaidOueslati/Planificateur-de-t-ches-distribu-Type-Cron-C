@@ -1,8 +1,10 @@
-#define _GNU_SOURCE
+#define _GNU_SOURCE 
 #include <fcntl.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/select.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <stdlib.h>
@@ -14,6 +16,8 @@
 #include <stdint.h>
 #include <signal.h>
 
+#define FIFO_REQ "./erraid.fifo"
+#define MAX_MSG 1024
 #define TASKS_DIR "./tasks"
 #define MAX_PATH_LEN 512
 #define TYPE_SIMPLE 0x5349
@@ -409,20 +413,156 @@ static char *format_task_history(const char *task_id) {
     return buf;
 }
 
+/* Ecrit exactement n octets (gère EINTR) */
+static void write_all(int fd, const void *buf, size_t n) {
+    const char *p = (const char *)buf;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
+    }
+}
+
+/* Envoie une réponse au client dans sa FIFO */
+static void reply_to_client(const char *reply_fifo, const char *payload, int is_error) {
+    int fd = open(reply_fifo, O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return;
+
+    if (is_error) write_all(fd, "ERR\n", 4);
+    else write_all(fd, "OK\n", 3);
+
+    if (payload) write_all(fd, payload, strlen(payload));
+    close(fd);
+}
+
+/* Traite une requête (une ligne) reçue sur la FIFO */
+static void handle_request_line(char *line) {
+    line[strcspn(line, "\n")] = '\0';
+
+    char cmd[16] = {0};
+    char arg1[256] = {0};
+    char reply_fifo[MAX_PATH_LEN] = {0};
+
+    int n = sscanf(line, "%15s %255s %511s", cmd, arg1, reply_fifo);
+    if (n < 2) return;
+
+    if (strcmp(cmd, "LIST") == 0) {
+        /* LIST <reply_fifo> */
+        strncpy(reply_fifo, arg1, sizeof(reply_fifo) - 1);
+        char *s = format_list_tasks();
+        if (!s) reply_to_client(reply_fifo, "cannot list tasks\n", 1);
+        else { reply_to_client(reply_fifo, s, 0); free(s); }
+        return;
+    }
+
+    if (strcmp(cmd, "INFO") == 0) {
+        /* INFO <id> <reply_fifo> */
+        if (n < 3) return;
+        char *s = format_task_info(arg1);
+        if (!s) reply_to_client(reply_fifo, "cannot read info\n", 1);
+        else { reply_to_client(reply_fifo, s, 0); free(s); }
+        return;
+    }
+
+    if (strcmp(cmd, "HIST") == 0) {
+        /* HIST <id> <reply_fifo> */
+        if (n < 3) return;
+        char *s = format_task_history(arg1);
+        if (!s) reply_to_client(reply_fifo, "cannot read history\n", 1);
+        else { reply_to_client(reply_fifo, s, 0); free(s); }
+        return;
+    }
+
+    /* commande inconnue : tenter de répondre si on a un reply_fifo */
+    strncpy(reply_fifo, arg1, sizeof(reply_fifo) - 1);
+    reply_to_client(reply_fifo, "unknown command\n", 1);
+}
+
+
 
 int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
     signal(SIGINT, handle_sigint);
-    mkdir(TASKS_DIR, 0755);
-    time_t now = time(NULL);
-    struct tm *tm_now = localtime(&now);
-    if (tm_now) {
-        int s = 60 - tm_now->tm_sec;
-        if (s > 0 && s <= 60) sleep((unsigned)s);
+    /* FIFO de requêtes (bloc A) */
+    unlink(FIFO_REQ);
+    if (mkfifo(FIFO_REQ, 0644) < 0 && errno != EEXIST) {
+        perror("mkfifo");
+        return 1;
     }
 
+    int fd_fifo = open(FIFO_REQ, O_RDONLY | O_NONBLOCK);
+    if (fd_fifo < 0) {
+        perror("open FIFO_REQ");
+        return 1;
+    }
+
+    /* garder un writer ouvert pour éviter EOF quand aucun client */
+    int fd_fifo_w = open(FIFO_REQ, O_WRONLY | O_NONBLOCK);
+    (void)fd_fifo_w;
+
+    mkdir(TASKS_DIR, 0755);
+
     while (!stop) {
+        /* Attendre une requête OU le prochain tick de minute */
+        time_t now2 = time(NULL);
+        struct tm *tm2 = localtime(&now2);
+        int timeout_sec = 1;
+        if (tm2) {
+            timeout_sec = 60 - tm2->tm_sec;
+            if (timeout_sec <= 0 || timeout_sec > 60) timeout_sec = 1;
+        }
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd_fifo, &rfds);
+
+        struct timeval tv;
+        tv.tv_sec = timeout_sec;
+        tv.tv_usec = 0;
+
+        int sr = select(fd_fifo + 1, &rfds, NULL, NULL, &tv);
+        if (sr > 0 && FD_ISSET(fd_fifo, &rfds)) {
+            char buf[MAX_MSG];
+            ssize_t nread = read(fd_fifo, buf, sizeof(buf) - 1);
+
+            if (nread < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                perror("read FIFO_REQ");
+                continue;
+            }
+
+            if (nread == 0) {
+                /* EOF: réouvrir la FIFO */
+                close(fd_fifo);
+                fd_fifo = open(FIFO_REQ, O_RDONLY | O_NONBLOCK);
+                if (fd_fifo < 0) {
+                    perror("reopen FIFO_REQ");
+                    stop = 1;
+                }
+                continue;
+            }
+
+            /* nread > 0 : traiter les requêtes */
+            buf[nread] = '\0';
+
+            char *save = NULL;
+            char *line = strtok_r(buf, "\n", &save);
+            while (line) {
+                char tmp[MAX_MSG];
+                snprintf(tmp, sizeof(tmp), "%s\n", line);
+                handle_request_line(tmp);
+                line = strtok_r(NULL, "\n", &save);
+            }
+        }
+
+
+
         DIR *d = opendir(TASKS_DIR);
         if (d) {
             struct dirent *entry;
@@ -447,13 +587,12 @@ int main(int argc, char *argv[]) {
             closedir(d);
         }
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
-        time_t end = time(NULL);
-        struct tm *tm_end = localtime(&end);
-        if (tm_end) {
-            int s = 60 - tm_end->tm_sec;
-            if (s > 0 && s <= 60) sleep((unsigned)s);
-        }
     }
     fprintf(stderr, "erraid: reçu signal de terminaison. Sortie.\n");
+    close(fd_fifo);
+    if (fd_fifo_w >= 0) close(fd_fifo_w);
+    unlink(FIFO_REQ);
+
     return 0;
+    
 }
