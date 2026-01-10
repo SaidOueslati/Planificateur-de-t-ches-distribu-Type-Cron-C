@@ -14,10 +14,9 @@ all: erraid tadmor
 erraid: erraid.o
 	$(CC) $(CFLAGS) -o erraid erraid.o
 
-# Compilation du client tadmor (à faire plus tard)
-tadmor: 
-	touch tadmor
-	chmod +x tadmor
+# Compilation du client tadmor (CORRIGÉ)
+tadmor: tadmor.o
+	$(CC) $(CFLAGS) -o tadmor tadmor.o
 
 # Règle générique pour les fichiers .o
 %.o: %.c
