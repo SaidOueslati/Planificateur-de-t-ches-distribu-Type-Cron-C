@@ -257,7 +257,49 @@ static int run_command_tree(const char *dir_cmd, int fd_out, int fd_err) {
             return run_command_tree(sub_target, fd_out, fd_err);
         }
         return 0; 
-    }    
+    }
+    if (type == TYPE_PIPE) {
+        uint32_t n_be;
+        if (lire_exact(fd, &n_be, 4) != 4) return 0xFFFF;
+        uint32_t n = be32toh(n_be);
+
+        int tube_precedent = -1;
+        int dernier_ret = 0;
+
+        for (uint32_t i = 0; i < n; i++) {
+            int p[2];
+            if (i < n - 1) {
+                if (pipe(p) < 0) return 0xFFFF;
+            }
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (i > 0) {
+                    dup2(tube_precedent, STDIN_FILENO);
+                    close(tube_precedent);
+                }
+                if (i < n - 1) {
+                    close(p[0]); 
+                    dup2(p[1], STDOUT_FILENO);
+                    close(p[1]);
+                } else {
+                    if (fd_out != -1) dup2(fd_out, STDOUT_FILENO);
+                    if (fd_err != -1) dup2(fd_err, STDERR_FILENO);
+                }
+                char sous_chemin[MAX_PATH_LEN];
+                snprintf(sous_chemin, sizeof(sous_chemin), "%s/%u", dir_cmd, i);
+                exit(run_command_tree(sous_chemin, -1, -1));
+            }
+            if (i > 0) close(tube_precedent);
+            if (i < n - 1) {
+                close(p[1]); 
+                tube_precedent = p[0];
+            }
+            int status;
+            waitpid(pid, &status, 0);
+            if (WIFEXITED(status)) dernier_ret = WEXITSTATUS(status);
+        }
+        return dernier_ret;
+    }  
     return 0xFFFF;
 }
 
